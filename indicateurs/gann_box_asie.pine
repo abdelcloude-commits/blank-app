@@ -1,0 +1,254 @@
+//@version=6
+// Carré (boîte) de Gann sur la session asiatique.
+// Reproduit la méthode de la vidéo « Le secret du carré de Gann » (@SAIYAN_ZENO) :
+//   1. boîte de Gann du plus bas au plus haut de la session de Tokyo, prolongée à droite ;
+//   2. à partir de Londres, attendre un retest d'une ligne ;
+//   3. une ligne cassée vers l'intérieur est annulée, un bord cassé vers l'extérieur reste valable ;
+//   4. objectif : ligne suivante (1R minimum) à l'intérieur, 1R fixe à l'extérieur ; 1 trade par jour.
+// Non précisé dans la vidéo, donc choisi ici : stop derrière la bougie de retest, marge et tolérance.
+indicator("Carré de Gann - Session asiatique", "Gann Asie", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+
+// ───── Entrées ─────
+G1 = "Sessions (heure locale de chaque place)"
+string tkS = input.session("0900-1500", "Tokyo", group = G1)
+string ldS = input.session("0830-1630", "Londres", group = G1)
+string nyS = input.session("0930-1600", "New York", group = G1)
+bool showSess = input.bool(true, "Afficher les boîtes Londres / New York", group = G1)
+
+G2 = "Niveaux de prix"
+bool p25 = input.bool(true, "0.25", group = G2, inline = "p")
+bool p38 = input.bool(true, "0.382", group = G2, inline = "p")
+bool p50 = input.bool(true, "0.5", group = G2, inline = "p")
+bool p61 = input.bool(true, "0.618", group = G2, inline = "p")
+bool p75 = input.bool(true, "0.75", group = G2, inline = "p")
+bool showTime = input.bool(true, "Afficher les lignes de temps", group = G2)
+bool showLbl = input.bool(true, "Afficher les étiquettes", group = G2)
+
+G3 = "Signaux"
+bool showSig = input.bool(true, "Afficher les signaux", group = G3)
+bool oneDay = input.bool(true, "Un seul trade par jour", group = G3)
+bool keepBroken = input.bool(false, "Garder les lignes intérieures cassées", group = G3, tooltip = "Désactivé = règle de la vidéo : une ligne intérieure cassée ne compte plus.")
+float tolPct = input.float(1.0, "Tolérance de contact (% de la boîte)", minval = 0, step = 0.5, group = G3)
+float bufPct = input.float(2.0, "Marge du stop (% de la boîte)", minval = 0.1, step = 0.5, group = G3)
+
+G4 = "Couleurs"
+color cBox = input.color(color.new(color.gray, 75), "Boîte de Gann", group = G4)
+color cLine = input.color(color.new(color.silver, 30), "Lignes", group = G4)
+color cLd = input.color(color.new(color.yellow, 85), "Londres", group = G4)
+color cNy = input.color(color.new(color.blue, 85), "New York", group = G4)
+
+TK = "Asia/Tokyo"
+LD = "Europe/London"
+NY = "America/New_York"
+
+// ───── Outils ─────
+num(string s, int a, int b) =>
+    int(str.tonumber(str.substring(s, a, b)))
+
+sessBox(bool inside, color c) =>
+    var box b = na
+    if inside and not inside[1]
+        b := box.new(time, high, time_close, low, xloc = xloc.bar_time, border_color = color.new(c, 100), bgcolor = c)
+    else if inside and not na(b)
+        b.set_top(math.max(b.get_top(), high))
+        b.set_bottom(math.min(b.get_bottom(), low))
+        b.set_right(time_close)
+    na(b)
+
+// ───── Niveaux actifs (ordre croissant) ─────
+var array<float> ratios = array.new<float>()
+var array<float> tRatios = array.from(0.25, 0.382, 0.5, 0.618, 0.75)
+if barstate.isfirst
+    ratios.push(0.0)
+    if p25
+        ratios.push(0.25)
+    if p38
+        ratios.push(0.382)
+    if p50
+        ratios.push(0.5)
+    if p61
+        ratios.push(0.618)
+    if p75
+        ratios.push(0.75)
+    ratios.push(1.0)
+
+// ───── État du jour ─────
+var float hi = na
+var float lo = na
+var int ldStart = na
+var int dayEnd = na
+var box gBox = na
+var array<line> hLines = array.new<line>()
+var array<label> hLabels = array.new<label>()
+var array<line> vLines = array.new<line>()
+var array<label> vLabels = array.new<label>()
+var array<bool> dead = array.new<bool>()
+var array<bool> used = array.new<bool>()
+var int nbDay = 0
+
+// ───── Position suivie ─────
+var int dir = 0
+var float entry = na
+var float sl = na
+var float tp = na
+var line slLine = na
+var line tpLine = na
+var int wins = 0
+var int losses = 0
+var int others = 0
+var float totR = 0.0
+
+bool inTk = not na(time(timeframe.period, tkS, TK))
+bool inLd = not na(time(timeframe.period, ldS, LD))
+bool inNy = not na(time(timeframe.period, nyS, NY))
+bool newTk = inTk and not inTk[1]
+
+sessBox(inLd and showSess, cLd)
+sessBox(inNy and showSess, cNy)
+
+closeTrade(float px, float rk) =>
+    dir * (px - entry) / rk
+
+// ───── 1. Gestion de la position ouverte ─────
+if dir != 0 and barstate.isconfirmed
+    float rk = math.abs(entry - sl)
+    bool hitSl = dir == 1 ? low <= sl : high >= sl
+    bool hitTp = dir == 1 ? high >= tp : low <= tp
+    bool over = time_close >= dayEnd or newTk
+    slLine.set_x2(time_close)
+    tpLine.set_x2(time_close)
+    if hitSl // stop et objectif dans la même bougie : compté perdant
+        losses += 1
+        totR -= 1
+        dir := 0
+    else if hitTp
+        wins += 1
+        totR += closeTrade(tp, rk)
+        dir := 0
+    else if over
+        others += 1
+        totR += closeTrade(close, rk)
+        dir := 0
+
+// ───── 2. Boîte de Gann ─────
+if newTk
+    hi := high
+    lo := low
+    int y = year(time, TK)
+    int m = month(time, TK)
+    int d = dayofmonth(time, TK)
+    ldStart := timestamp(LD, y, m, d, num(ldS, 0, 2), num(ldS, 2, 4))
+    dayEnd := timestamp(NY, y, m, d, num(nyS, 5, 7), num(nyS, 7, 9))
+    nbDay := 0
+    hLines.clear()
+    hLabels.clear()
+    vLines.clear()
+    vLabels.clear()
+    dead.clear()
+    used.clear()
+    gBox := box.new(time, hi, dayEnd, lo, xloc = xloc.bar_time, border_color = cLine, bgcolor = cBox)
+    for r in ratios
+        dead.push(false)
+        used.push(false)
+        hLines.push(line.new(time, lo, dayEnd, lo, xloc = xloc.bar_time, color = cLine))
+        if showLbl
+            hLabels.push(label.new(dayEnd, lo, str.tostring(r), xloc = xloc.bar_time, style = label.style_label_left, color = color.new(color.gray, 100), textcolor = cLine, size = size.small))
+    if showTime
+        for r in tRatios
+            int x = time + int((dayEnd - time) * r)
+            vLines.push(line.new(x, lo, x, hi, xloc = xloc.bar_time, color = cLine))
+            if showLbl
+                vLabels.push(label.new(x, hi, str.tostring(r), xloc = xloc.bar_time, style = label.style_label_down, color = color.new(color.gray, 100), textcolor = cLine, size = size.small))
+else if inTk and not na(hi)
+    hi := math.max(hi, high)
+    lo := math.min(lo, low)
+
+if inTk and not na(gBox)
+    gBox.set_top(hi)
+    gBox.set_bottom(lo)
+    for [i, l] in hLines
+        float p = lo + (hi - lo) * ratios.get(i)
+        l.set_y1(p)
+        l.set_y2(p)
+    for [i, t] in hLabels
+        t.set_y(lo + (hi - lo) * ratios.get(i))
+    for l in vLines
+        l.set_y1(lo)
+        l.set_y2(hi)
+    for t in vLabels
+        t.set_y(hi)
+
+// ───── 3. Cassures et retests, de l'ouverture de Londres à la clôture de New York ─────
+float rng = hi - lo
+float tol = rng * tolPct / 100
+bool active = not na(rng) and rng > 0 and not inTk and time >= ldStart and time_close < dayEnd
+int longIdx = -1
+int shortIdx = -1
+float pc = close[1]
+float pl = low[1]
+float ph = high[1]
+
+if active and barstate.isconfirmed
+    for i = 0 to ratios.size() - 1
+        float r = ratios.get(i)
+        float lv = lo + rng * r
+        bool up = pc <= lv and close > lv
+        bool dn = pc >= lv and close < lv
+        if up or dn
+            bool outward = (up and r == 1.0) or (dn and r == 0.0)
+            bool inner = r > 0.0 and r < 1.0
+            if not outward and not (inner and keepBroken)
+                dead.set(i, true)
+        else if not dead.get(i) and not used.get(i)
+            if close > lv and low <= lv + tol and pl > lv + tol
+                longIdx := i // la plus haute ligne touchée sous le prix
+            if close < lv and high >= lv - tol and ph < lv - tol and shortIdx == -1
+                shortIdx := i // la plus basse ligne touchée au-dessus du prix
+
+// Bougie qui touche une ligne de chaque côté : pas de direction, pas de signal.
+int sig = longIdx >= 0 and shortIdx == -1 ? 1 : shortIdx >= 0 and longIdx == -1 ? -1 : 0
+if sig != 0 and dir == 0 and (not oneDay or nbDay == 0)
+    int k = sig == 1 ? longIdx : shortIdx
+    bool ext = close > hi or close < lo
+    entry := close
+    sl := sig == 1 ? low - rng * bufPct / 100 : high + rng * bufPct / 100
+    float rk = math.abs(entry - sl)
+    tp := entry + sig * rk
+    if not ext
+        // première ligne dans le sens du trade située à 1R ou plus ; sinon 1R
+        float best = na
+        for r in ratios
+            float lv = lo + rng * r
+            float dist = sig * (lv - entry)
+            if dist >= rk and (na(best) or dist < sig * (best - entry))
+                best := lv
+        tp := na(best) ? tp : best
+    dir := sig
+    nbDay += 1
+    used.set(k, true)
+    slLine := line.new(time, sl, time_close, sl, xloc = xloc.bar_time, color = showSig ? color.red : color.new(color.red, 100), width = 2)
+    tpLine := line.new(time, tp, time_close, tp, xloc = xloc.bar_time, color = showSig ? color.green : color.new(color.green, 100), width = 2)
+    string rTxt = str.tostring(math.abs(tp - entry) / rk, "0.0") + "R"
+    string txt = (sig == 1 ? "ACHAT " : "VENTE ") + str.tostring(ratios.get(k)) + (ext ? " ext. " : " ") + rTxt
+    if showSig
+        label.new(time, sig == 1 ? low : high, txt, xloc = xloc.bar_time, style = sig == 1 ? label.style_label_up : label.style_label_down, color = sig == 1 ? color.green : color.red, textcolor = color.white, size = size.small)
+    alert("Gann Asie " + syminfo.ticker + " : " + txt + " | entrée " + str.tostring(entry, format.mintick) + " | SL " + str.tostring(sl, format.mintick) + " | TP " + str.tostring(tp, format.mintick), alert.freq_once_per_bar_close)
+
+// ───── 4. Bilan ─────
+var table tb = table.new(position.bottom_right, 2, 4, bgcolor = color.new(color.black, 30))
+if barstate.islast
+    int dec = wins + losses
+    tb.cell(0, 0, "Gagnants / perdants", text_color = color.white, text_size = size.small)
+    tb.cell(1, 0, str.tostring(wins) + " / " + str.tostring(losses), text_color = color.white, text_size = size.small)
+    tb.cell(0, 1, "Clôturés fin de journée", text_color = color.white, text_size = size.small)
+    tb.cell(1, 1, str.tostring(others), text_color = color.white, text_size = size.small)
+    tb.cell(0, 2, "Taux de réussite", text_color = color.white, text_size = size.small)
+    tb.cell(1, 2, dec > 0 ? str.tostring(100.0 * wins / dec, "0") + " %" : "-", text_color = color.white, text_size = size.small)
+    tb.cell(0, 3, "Total (hors frais)", text_color = color.white, text_size = size.small)
+    tb.cell(1, 3, str.tostring(totR, "0.0") + " R", text_color = color.white, text_size = size.small)
+
+plot(hi, "Haut Asie", display = display.data_window)
+plot(lo, "Bas Asie", display = display.data_window)
+
+if barstate.isfirst and (not timeframe.isintraday or timeframe.multiplier > 30)
+    runtime.error("Utilisez une unité de temps de 30 minutes ou moins (5 minutes dans la vidéo).")
