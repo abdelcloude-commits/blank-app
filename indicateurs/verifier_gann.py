@@ -1,7 +1,8 @@
 """Rejoue les règles de gann_box_asie.pine sur un historique XAU/USD 5 min.
 
-Usage : python3 -I verifier_gann.py historique.json [fuseau]
-L'historique est {"result": "datetime;open;high;low;close\\n..."} (format Twelve Data).
+Usage : python3 -I verifier_gann.py historique1.json [historique2.json ...]
+Heures lues en Australia/Sydney (défaut Twelve Data) ; samedi et dimanche ignorés.
+Chaque fichier est {"result": "datetime;open;high;low;close\\n..."} (format Twelve Data).
 Lecture seule : aucun accès réseau, aucun fichier écrit.
 """
 import json
@@ -82,12 +83,19 @@ def run_day(bars, day):
 
 
 def main():
-    bars = load(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "Australia/Sydney")
+    merged = {b[0]: b for path in sys.argv[1:] for b in load(path, "Australia/Sydney")}
+    bars = [merged[t] for t in sorted(merged)]
+    by_day = {}
+    for b in bars:
+        by_day.setdefault(b[0].date(), []).append(b)
     print("Historique UTC :", bars[0][0], "->", bars[-1][0], len(bars), "bougies")
     results = []
-    for day in sorted({b[0].date() for b in bars}):
-        res = run_day(bars, day)
+    for day, day_bars in by_day.items():
+        if day.weekday() >= 5:  # marché fermé : la source répète des cours figés
+            continue
+        res = run_day(day_bars, day)
         if not res:
+            print(day, f"ignoré : session de Tokyo incomplète ({len(day_bars)} bougies ce jour)")
             continue
         hi, lo, tr = res
         line = f"{day} haut {hi:.2f} bas {lo:.2f} "
@@ -96,11 +104,31 @@ def main():
                      f"{' ext' if tr['ext'] else ''} entree {tr['entree']:.2f} SL {tr['sl']:.2f} TP {tr['tp']:.2f} ")
             line += f"{tr['R']:+.2f}R" if "R" in tr else "ouvert"
             if "R" in tr:
-                results.append(tr["R"])
+                results.append((day, tr))
         print(line)
-    if results:
-        wins = sum(r > 0 for r in results)
-        print(f"{len(results)} trades, {wins} positifs, total {sum(results):+.2f}R")
+
+    def summary(name, trades, spread=0.0):
+        rs = [t["R"] - spread / abs(t["entree"] - t["sl"]) for _, t in trades]
+        if rs:
+            wins = sum(t["R"] > 0 for _, t in trades)
+            print(f"{name:<22}{len(rs):>4} trades {wins:>4} positifs ({100 * wins / len(rs):.0f} %) "
+                  f"total {sum(rs):+.2f}R moyenne {sum(rs) / len(rs):+.2f}R")
+
+    print()
+    summary("Total", results)
+    summary("Total, spread 0.20 $", results, 0.20)
+    best = sorted(results, key=lambda x: x[1]["R"], reverse=True)
+    summary("Sans les 3 meilleurs", best[3:])
+    summary("Intérieur", [x for x in results if not x[1]["ext"]])
+    summary("Extérieur", [x for x in results if x[1]["ext"]])
+    for month in sorted({d.strftime("%Y-%m") for d, _ in results}):
+        summary(month, [x for x in results if x[0].strftime("%Y-%m") == month])
+    curve = peak = drop = 0.0
+    for _, t in results:
+        curve += t["R"]
+        peak = max(peak, curve)
+        drop = max(drop, peak - curve)
+    print(f"Pire recul : {drop:.2f}R")
 
 
 if __name__ == "__main__":
