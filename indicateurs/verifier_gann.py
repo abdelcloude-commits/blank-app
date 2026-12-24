@@ -7,7 +7,7 @@ Lecture seule : aucun accès réseau, aucun fichier écrit.
 """
 import json
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 RATIOS = [0.0, 0.25, 0.382, 0.5, 0.618, 0.75, 1.0]
@@ -27,8 +27,39 @@ def load(path, tz):
     return sorted(bars)
 
 
-def run_day(bars, day):
-    """Un trade par jour au plus ; renvoie (haut, bas, trade ou None)."""
+def compare_stops(by_day, split=date(2026, 10, 1), spread=0.20):
+    """Choisit le stop sur la période avant split, puis le vérifie sur la suite (spread déduit)."""
+    stops = [("bougie", x) for x in (0.02, 0.05, 0.10, 0.15, 0.25)]
+    stops += [("ligne", x) for x in (0.10, 0.15, 0.25, 0.40)]
+
+    def stats(trades):
+        rs = [t["R"] - spread / abs(t["entree"] - t["sl"]) for t in trades]
+        n, mean = len(rs), sum(rs) / len(rs)
+        err = 1.96 * (sum((r - mean) ** 2 for r in rs) / (n - 1) / n) ** 0.5
+        wins = sum(t["R"] > 0 for t in trades)
+        return mean, f"{n:>3} trades {100 * wins / n:>3.0f} % {sum(rs):>+7.2f}R moy {mean:+.2f} ±{err:.2f}"
+
+    rows = []
+    for stop in stops:
+        parts = ([], [])
+        for day, bars in by_day.items():
+            res = run_day(bars, day, stop) if day.weekday() < 5 else None
+            if res and res[2] and "R" in res[2]:
+                parts[day >= split].append(res[2])
+        rows.append((stop, stats(parts[0]), stats(parts[1])))
+    best = max(rows, key=lambda r: r[1][0])
+    print(f"\nComparaison des stops, spread {spread:.2f} $ déduit, réglage avant le {split}, vérification après")
+    for row in rows:
+        (kind, x), train, test = row
+        print(f"{kind:>6} {100 * x:>3.0f} % | {train[1]} | {test[1]}{'  <- choisi' if row is best else ''}")
+
+
+def run_day(bars, day, stop=("bougie", BUF)):
+    """Un trade par jour au plus ; renvoie (haut, bas, trade ou None).
+
+    stop : ("bougie", x) = derrière la bougie de retest ; ("ligne", x) = derrière la ligne ;
+    x est la distance en fraction de la hauteur de la boîte.
+    """
     at = lambda tz, h, m: datetime(day.year, day.month, day.day, h, m, tzinfo=tz).astimezone(UTC)
     asia = [b for b in bars if at(TK, 9, 0) <= b[0] < at(TK, 15, 0)]
     if len(asia) < 60:
@@ -72,7 +103,8 @@ def run_day(bars, day):
         if bool(longs) == bool(shorts):
             continue
         s = 1 if longs else -1
-        sl = l - BUF * rng if s == 1 else h + BUF * rng
+        base = (l if s == 1 else h) if stop[0] == "bougie" else lo + rng * (longs[-1] if longs else shorts[0])
+        sl = base - s * stop[1] * rng
         rk = abs(c - sl)
         ext = c > hi or c < lo
         dists = [s * (lo + rng * r - c) for r in RATIOS]
@@ -129,6 +161,7 @@ def main():
         peak = max(peak, curve)
         drop = max(drop, peak - curve)
     print(f"Pire recul : {drop:.2f}R")
+    compare_stops(by_day)
 
 
 if __name__ == "__main__":
